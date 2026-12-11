@@ -26,7 +26,7 @@ void setup () {
             Serial.printf ("Error %s\n", ping.errText ());
         } else {
             Serial.printf ("Ping statistics for %s:\n"
-                        "    Packets: Sent = %i, Received = %i, Lost = %i", ping.target (), ping.sent (), ping.received (), ping.lost ());
+                        "    Packets: Sent = %lu, Received = %lu, Lost = %lu", ping.target (), ping.sent (), ping.received (), ping.lost ());
             if (ping.sent ()) {
                 Serial.printf (" (%.2f%% loss)\nRound trip:\n"
                             "   Min = %.3fms, Max = %.3fms, Avg = %.3fms, Stdev = %.3fms\n", (float) ping.lost () / (float) ping.sent () * 100, ping.min_time (), ping.max_time (), ping.mean_time (), sqrt (ping.var_time () / ping.received ()));
@@ -51,7 +51,7 @@ void setup () {
         Serial.printf ("Error %s\n", ping.errText ());
     } else {
         Serial.printf ("Ping statistics for %s:\n"
-                       "    Packets: Sent = %i, Received = %i, Lost = %i", ping.target (), ping.sent (), ping.received (), ping.lost ());
+                       "    Packets: Sent = %lu, Received = %lu, Lost = %lu", ping.target (), ping.sent (), ping.received (), ping.lost ());
         if (ping.sent ()) {
             Serial.printf (" (%.2f%% loss)\nRound trip:\n"
                            "   Min = %.3fms, Max = %.3fms, Avg = %.3fms, Stdev = %.3fms\n", (float) ping.lost () / (float) ping.sent () * 100, ping.min_time (), ping.max_time (), ping.mean_time (), sqrt (ping.var_time () / ping.received ()));
