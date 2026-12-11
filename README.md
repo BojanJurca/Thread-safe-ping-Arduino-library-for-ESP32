@@ -6,13 +6,13 @@ A robust, thread-safe ping implementation for ESP32, designed for multitasking e
 
 ## ✅ Features
 
-- **Thread‑safe**  
+- **Thread-safe**  
   Works reliably inside multiple FreeRTOS tasks without packet collisions.
 
 - **Intermediate result reporting**  
   Override `onReceive()` and `onWait()` to display progress in real time.
 
-- **Non‑blocking operation**  
+- **Non-blocking operation**  
   Uses raw sockets in non-blocking mode for precise timeout handling.
 
 - **Accurate timing**  
