@@ -1,10 +1,10 @@
 /*
     ThreadSafePing.cpp
 
-    This file is part of the ThreadSafe ESP32 Ping class: https://github.com/BojanJurca/Thread-safe-ping-Arduino-library-for-ESP32
+    This file is part of the ThreadSafe ESP32 Ping class: https://github.com
 
-    The library is based on the work of Jaume Olivé: https://github.com/pbecchi/ESP32_ping
-    and D. Varrel, whose implementation is included in the Arduino Library Manager: https://github.com/dvarrel
+    The library is based on the work of Jaume Olivé: https://github.com
+    and D. Varrel, whose implementation is included in the Arduino Library Manager: https://github.com
 
     These libraries lack some features:
 
@@ -13,34 +13,70 @@
       - IPv6 support (experimental; full IPv6 functionality on Arduino is still limited)
 
     This library was created to address these limitations and provide a more robust, 
-    task‑safe ping implementation for ESP32‑based ThreadSafe environments.
+    task-safe ping implementation for ESP32-based ThreadSafe environments.
 
-    March 12, 2026, Bojan Jurca
+    Dec 11, 2026, Bojan Jurca
 
 */
 
-
 #include "ThreadSafePing.h"
-#include <errno.h>
 #include <fcntl.h>
+#include <string.h>
 
-
-// constructor with specified target (the one without target specified is in ThreadSafePing_t.h)
+// constructor with specified target (the one without target specified is in ThreadSafePing.h)
 ThreadSafePing_t::ThreadSafePing_t (const char *pingTarget) {
     __errText__ = __resolveTargetName__ (pingTarget);
 }
 
-// constructor with specified target (the one without target specified is in ThreadSafePing_t.h)
+// constructor with specified target (the one without target specified is in ThreadSafePing.h)
 ThreadSafePing_t::ThreadSafePing_t (const IPAddress& pingTarget) {
     snprintf (__pingTargetIp__, sizeof (__pingTargetIp__), "%u.%u.%u.%u", pingTarget [0], pingTarget [1], pingTarget [2], pingTarget [3]);
     __errText__ = __resolveTargetName__ (__pingTargetIp__);
 }
 
+// returns true if STA is connected or SoftAP is active (prevents LwIP crash when WiFi is not ready)
+bool ThreadSafePing_t::__isNetworkAvailable__ () {
+    wifi_mode_t mode;
+    if (esp_wifi_get_mode (&mode) != ESP_OK)
+        return false;
+
+    if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)
+        return true;
+
+    return WiFi.isConnected () && WiFi.localIP () != IPAddress (0, 0, 0, 0);
+}
+
 // returns error text or NULL if OK
 const char *ThreadSafePing_t::__resolveTargetName__ (const char *pingTarget) {
-    if (!WiFi.isConnected () || WiFi.localIP () == IPAddress (0, 0, 0, 0)) // esp32 can crash without this check
+    if (!pingTarget || !*pingTarget)
+        return "invalid target";
+
+    if (!__isNetworkAvailable__ ()) // esp32 can crash without this check
         return "not connected";
 
+    // fast path: check if pingTarget is already a numeric IPv4 address (no DNS lookup needed)
+    __target_addr_IPv4__ = {};
+    __target_addr_IPv4__.sin_family = AF_INET;
+    __target_addr_IPv4__.sin_len = sizeof (__target_addr_IPv4__);
+    if (inet_pton (AF_INET, pingTarget, &__target_addr_IPv4__.sin_addr) == 1) {
+        __isIPv6__ = false;
+        strncpy (__pingTargetIp__, pingTarget, sizeof (__pingTargetIp__) - 1);
+        __pingTargetIp__ [sizeof (__pingTargetIp__) - 1] = 0;
+        return NULL; // OK
+    }
+
+    // fast path: check if pingTarget is already a numeric IPv6 address (no DNS lookup needed)
+    __target_addr_IPv6__ = {};
+    __target_addr_IPv6__.sin6_family = AF_INET6;
+    __target_addr_IPv6__.sin6_len = sizeof (__target_addr_IPv6__);
+    if (inet_pton (AF_INET6, pingTarget, &__target_addr_IPv6__.sin6_addr) == 1) {
+        __isIPv6__ = true;
+        strncpy (__pingTargetIp__, pingTarget, sizeof (__pingTargetIp__) - 1);
+        __pingTargetIp__ [sizeof (__pingTargetIp__) - 1] = 0;
+        return NULL; // OK
+    }
+
+    // hostname resolution via DNS
     struct addrinfo hints, *res, *p;
     memset (&hints, 0, sizeof (hints));
     hints.ai_family = AF_UNSPEC;
@@ -52,23 +88,31 @@ const char *ThreadSafePing_t::__resolveTargetName__ (const char *pingTarget) {
     if (e)
         return gai_strerror (e);
 
+    bool resolved = false;
     for (p = res; p != NULL; p = p->ai_next) {
         void *addr;
         if (p->ai_family == AF_INET) {
             __isIPv6__ = false;
             struct sockaddr_in *ipv4 = (struct sockaddr_in*) p->ai_addr;
             addr = &(ipv4->sin_addr);
-        } else {
+        } else if (p->ai_family == AF_INET6) {
             __isIPv6__ = true;
             struct sockaddr_in6 *ipv6 = (struct sockaddr_in6 *) p->ai_addr;
             addr = &(ipv6->sin6_addr);
+        } else {
+            continue;
         }
         inet_ntop (p->ai_family, addr, __pingTargetIp__, sizeof (__pingTargetIp__));
+        resolved = true;
         break;
     }
+
     xSemaphoreTake (getLwIpMutex (), portMAX_DELAY);
         freeaddrinfo (res);
     xSemaphoreGive (getLwIpMutex ());
+
+    if (!resolved)
+        return "invalid network address";
 
     if (__isIPv6__) {
         __target_addr_IPv6__ = {};
@@ -106,23 +150,25 @@ const char *ThreadSafePing_t::ping (const IPAddress& pingTarget, int count, int 
 
 // returns error text or NULL if OK
 const char *ThreadSafePing_t::ping (int count, int interval, int size, int timeout) {
-    if (!WiFi.isConnected () || WiFi.localIP () == IPAddress (0, 0, 0, 0))
+    if (!__isNetworkAvailable__ ())
         return "not connected";
 
     // check argument values
     if (count < 0) return "invalid value";
     if (interval < 1 || interval > 3600) return "invalid value";
-    if (size < 4 || size > 256) return "invalid value";
+    if (size < (int) sizeof (unsigned long) || size > PING_MAX_SIZE) return "invalid value";
     if (timeout < 1 || timeout > 30) return "invalid value";
 
     // initialize measuring variables
     __size__ = size;
     __sent__ = __received__ = __lost__ = 0;
     __stopped__ = false;
+    __elapsed_time__ = 0;
     __min_time__ = 1e9; // FLT_MAX;
     __max_time__ = 0;
     __mean_time__ = 0;
     __var_time__ = 0;
+    __last_mean_time__ = 0;
 
     // create socket
     xSemaphoreTake (getLwIpMutex (), portMAX_DELAY);
@@ -131,13 +177,13 @@ const char *ThreadSafePing_t::ping (int count, int interval, int size, int timeo
         if (sockfd < 0) {
             __errText__ = strerror (errno);
             xSemaphoreGive (getLwIpMutex ());
-            return strerror (errno);
+            return __errText__;
         }
 
         // make the socket non-blocking, so we can detect time-out later     
         if (fcntl (sockfd, F_SETFL, O_NONBLOCK) == -1) {
             __errText__ = strerror (errno);
-            close (sockfd);
+            closesocket (sockfd);
             xSemaphoreGive (getLwIpMutex ());
             return __errText__;
         }
@@ -148,15 +194,19 @@ const char *ThreadSafePing_t::ping (int count, int interval, int size, int timeo
         unsigned long sendMillis = millis ();
 
         __errText__ = __ping_send__ (sockfd, seqno, size);
-        if (__errText__)
+        if (__errText__) {
+            xSemaphoreTake (getLwIpMutex (), portMAX_DELAY);
+                closesocket (sockfd);
+            xSemaphoreGive (getLwIpMutex ());
             return __errText__;
+        }
 
         __sent__++;
 
-        int bytesReceived;
-        __ping_recv__ (sockfd, &bytesReceived, 1000000 * timeout);
+        int bytesReceived = 0;
+        __ping_recv__ (sockfd, &bytesReceived, 1000000UL * timeout);
 
-        if (__getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET].elapsed_time) {
+        if (__getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET].received) {
             // Update statistics
             __received__++;
             __elapsed_time__ = (float) __getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET].elapsed_time / 1000.0f;
@@ -173,13 +223,14 @@ const char *ThreadSafePing_t::ping (int count, int interval, int size, int timeo
         } else {
             __lost__++;
             __elapsed_time__ = 0;
+            bytesReceived = 0;
         }
 
         // report intermediate results 
         onReceive (bytesReceived);
 
-        if (seqno <= count || count == 0) {
-            while ((millis () - sendMillis < 1000L * interval) && !__stopped__) {
+        if (seqno < count || count == 0) {
+            while ((millis () - sendMillis < 1000UL * interval) && !__stopped__) {
                 // report waiting 
                 onWait ();
                 delay (10);
@@ -190,6 +241,10 @@ const char *ThreadSafePing_t::ping (int count, int interval, int size, int timeo
     xSemaphoreTake (getLwIpMutex (), portMAX_DELAY);
         closesocket (sockfd);
     xSemaphoreGive (getLwIpMutex ());
+
+    if (__received__ == 0)
+        __min_time__ = 0;
+
     return NULL; // OK
 }
 
@@ -199,94 +254,66 @@ const char *ThreadSafePing_t::__ping_send__ (int sockfd, uint16_t seqno, int siz
     int ping_size;
 
     if (__isIPv6__) {
-        struct icmp6_echo_hdr *iecho;
+        uint8_t packet [sizeof (struct icmp6_echo_hdr) + PING_MAX_SIZE];
+        struct icmp6_echo_hdr *iecho = (struct icmp6_echo_hdr *) packet;
         ping_size = sizeof (struct icmp6_echo_hdr) + size;
 
-        // construct ping block
-        // - first there is struct icmp_echo_hdr (https://github.com/ARMmbed/lwip/blob/master/src/include/lwip/prot/icmG.h). We'll use these fields:
-        //    - uint16_t id      - this is where we'll keep the socket number so that we would know from where ping packet has been send when we receive a reply 
-        //    - uint16_t seqno   - each packet gets it sequence number so we can distinguish one packet from another when we receive a reply
-        //    - uint16_t chksum  - needs to be calcualted
-        // - then we'll add the payload:
-        //    - unsigned long micros  - this is where we'll keep the time packet has been sent so we can calcluate round-trip time when we receive a reply
-        //    - unimportant data, just to fill the payload to the desired length
-
-        iecho = (struct icmp6_echo_hdr *) mem_malloc (ping_size);
-        if (!iecho)
-            return "out of memory";
-
         // initialize the data structure where the reply information will be stored when it arrives
-        __getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET] = { seqno, 0 };
+        __getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET] = { seqno, false, 0 };
 
         // prepare echo packet
-        size_t data_len = ping_size - sizeof (struct icmp6_echo_hdr);
         iecho->type = ICMP6_ECHO_REQUEST;
         iecho->code = 0;
         iecho->chksum = 0;
         iecho->id = sockfd;
         iecho->seqno = seqno;
 
-        // store micros at they are at send time
+        // store micros as they are at send time (alignment-safe)
         unsigned long sendMicros = micros ();
-        *(unsigned long *) (((char *) iecho) + sizeof (struct icmp6_echo_hdr)) = sendMicros;
+        memcpy (packet + sizeof (struct icmp6_echo_hdr), &sendMicros, sizeof (sendMicros));
 
         // fill the additional data buffer with some data
-        for (int i = sizeof (sendMicros); i < data_len; i++)
-            ((char *) iecho) [sizeof (struct icmp6_echo_hdr) + i] = (char) i;
+        for (int i = sizeof (sendMicros); i < size; i++)
+            packet [sizeof (struct icmp6_echo_hdr) + i] = (uint8_t) i;
 
-        // claculate checksum
+        // calculate checksum
         iecho->chksum = inet_chksum (iecho, ping_size);
 
         // send the packet
-        sent = sendto (sockfd, iecho, ping_size, 0, (struct sockaddr *) &__target_addr_IPv6__, sizeof (__target_addr_IPv6__));
-
-        mem_free (iecho);
+        xSemaphoreTake (getLwIpMutex (), portMAX_DELAY);
+            sent = sendto (sockfd, iecho, ping_size, 0, (struct sockaddr *) &__target_addr_IPv6__, sizeof (__target_addr_IPv6__));
+        xSemaphoreGive (getLwIpMutex ());
 
     } else {
-        struct icmp_echo_hdr *iecho;
+        uint8_t packet [sizeof (struct icmp_echo_hdr) + PING_MAX_SIZE];
+        struct icmp_echo_hdr *iecho = (struct icmp_echo_hdr *) packet;
         ping_size = sizeof (struct icmp_echo_hdr) + size;
 
-        // construct ping block
-        // - first there is struct icmp_echo_hdr (https://github.com/ARMmbed/lwip/blob/master/src/include/lwip/prot/icmG.h). We'll use these fields:
-        //    - uint16_t id      - this is where we'll keep the socket number so that we would know from where ping packet has been send when we receive a reply 
-        //    - uint16_t seqno   - each packet gets it sequence number so we can distinguish one packet from another when we receive a reply
-        //    - uint16_t chksum  - needs to be calcualted
-        // - then we'll add the payload:
-        //    - unsigned long micros  - this is where we'll keep the time packet has been sent so we can calcluate round-trip time when we receive a reply
-        //    - unimportant data, just to fill the payload to the desired length
-
-        iecho = (struct icmp_echo_hdr *) mem_malloc (ping_size);
-        if (!iecho)
-            return "out of memory";
-
         // initialize the structure where the reply information will be stored when it arrives
-        __getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET] = { seqno, 0 };
+        __getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET] = { seqno, false, 0 };
 
         // prepare echo packet
-        size_t data_len = ping_size - sizeof (struct icmp_echo_hdr);
         iecho->type = ICMP_ECHO;
         iecho->code = 0;
         iecho->chksum = 0;
         iecho->id = sockfd;
         iecho->seqno = seqno;
 
-        // store micros as they are at send time
+        // store micros as they are at send time (alignment-safe)
         unsigned long sendMicros = micros ();
-        *(unsigned long *) (((char *) iecho) + sizeof (struct icmp_echo_hdr)) = sendMicros;
+        memcpy (packet + sizeof (struct icmp_echo_hdr), &sendMicros, sizeof (sendMicros));
 
         // fill the additional data buffer with some data
-        for (int i = sizeof (sendMicros); i < data_len; i++)
-            ((char *) iecho) [sizeof (struct icmp_echo_hdr) + i] = (char) i;
+        for (int i = sizeof (sendMicros); i < size; i++)
+            packet [sizeof (struct icmp_echo_hdr) + i] = (uint8_t) i;
 
-        // claculate checksum
+        // calculate checksum
         iecho->chksum = inet_chksum (iecho, ping_size);
 
         // send the packet
         xSemaphoreTake (getLwIpMutex (), portMAX_DELAY);
             sent = sendto (sockfd, iecho, ping_size, 0, (struct sockaddr *) &__target_addr_IPv4__, sizeof (__target_addr_IPv4__));
         xSemaphoreGive (getLwIpMutex ());
-        
-        mem_free (iecho);
     }
 
     if (sent != ping_size)
@@ -297,24 +324,30 @@ const char *ThreadSafePing_t::__ping_send__ (int sockfd, uint16_t seqno, int siz
 
 // returns error text or NULL if OK
 const char *ThreadSafePing_t::__ping_recv__ (int sockfd, int *bytes, unsigned long timeoutMicros) {
-    char buf [300];
+    char buf [sizeof (struct ip_hdr) + 40 + sizeof (struct icmp6_echo_hdr) + PING_MAX_SIZE];
 
     struct sockaddr_in  from_addr_IPv4;
     struct sockaddr_in6 from_addr_IPv6;
-    int fromlen;
+    socklen_t fromlen;
 
     unsigned long startMicros = micros ();
 
     // receive the echo packet
     while (true) {
 
-        // did some other process poick up our echo reply and already done the job for us? 
-        if (__getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET].elapsed_time)
+        // did some other process pick up our echo reply and already done the job for us? 
+        if (__getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET].received)
             return NULL; // OK
 
         // read echo packet without waiting
         xSemaphoreTake (getLwIpMutex (), portMAX_DELAY);
-             *bytes = __isIPv6__ ? recvfrom (sockfd, buf, sizeof (buf), 0, (struct sockaddr *) &from_addr_IPv6, (socklen_t *) &fromlen) : recvfrom (sockfd, buf, sizeof (buf), 0, (struct sockaddr *) &from_addr_IPv4, (socklen_t *) &fromlen);
+            if (__isIPv6__) {
+                fromlen = sizeof (from_addr_IPv6);
+                *bytes = recvfrom (sockfd, buf, sizeof (buf), 0, (struct sockaddr *) &from_addr_IPv6, &fromlen);
+            } else {
+                fromlen = sizeof (from_addr_IPv4);
+                *bytes = recvfrom (sockfd, buf, sizeof (buf), 0, (struct sockaddr *) &from_addr_IPv4, &fromlen);
+            }
         xSemaphoreGive (getLwIpMutex ());
 
         if (*bytes <= 0) {
@@ -341,7 +374,7 @@ const char *ThreadSafePing_t::__ping_recv__ (int sockfd, int *bytes, unsigned lo
             type = iecho->type;
             id = iecho->id;
             seqno = iecho->seqno;
-            sentMicros = *(unsigned long *) (((char *) iecho) + sizeof (struct icmp6_echo_hdr));
+            memcpy (&sentMicros, ((char *) iecho) + sizeof (struct icmp6_echo_hdr), sizeof (sentMicros));
 
             // subtract IPv6 internet header and struct icmp6_echo_hdr header from *bytes
             *bytes -= (40 + sizeof (struct icmp6_echo_hdr));
@@ -359,7 +392,7 @@ const char *ThreadSafePing_t::__ping_recv__ (int sockfd, int *bytes, unsigned lo
             type = iecho->type;
             id = iecho->id;
             seqno = iecho->seqno;
-            sentMicros = *(unsigned long *) (((char *) iecho) + sizeof (struct icmp_echo_hdr));
+            memcpy (&sentMicros, ((char *) iecho) + sizeof (struct icmp_echo_hdr), sizeof (sentMicros));
 
             // subtract IPv4 internet header and icmp_echo_hdr from *bytes
             *bytes -= (iphdr_len + sizeof (struct icmp_echo_hdr));
@@ -371,13 +404,14 @@ const char *ThreadSafePing_t::__ping_recv__ (int sockfd, int *bytes, unsigned lo
 
         // now we should consider several options:
 
-        // did we pick up the echo packet that was send through the socket sockfd?
+        // did we pick up the echo packet that was sent through the socket sockfd?
         if (id == sockfd) {
 
             // did we pick up the echo packet with the latest sequence number?
             if (__getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET].seqno == seqno) {
                 // write information about the reply in the data structure
                 __getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET].elapsed_time = micros () - sentMicros;
+                __getPingReplies__ () [sockfd - LWIP_SOCKET_OFFSET].received = true;
                 return NULL; // OK
             } // else the sequence numbers do not match, ignore this echo packet, its time-out has probably already been reported
         } else {    // we picked up an echo packet that was sent from another socket
@@ -385,6 +419,7 @@ const char *ThreadSafePing_t::__ping_recv__ (int sockfd, int *bytes, unsigned lo
             if (__getPingReplies__ () [id - LWIP_SOCKET_OFFSET].seqno == seqno) {
                 // write information about the reply in the data structure
                 __getPingReplies__ () [id - LWIP_SOCKET_OFFSET].elapsed_time = micros () - sentMicros;
+                __getPingReplies__ () [id - LWIP_SOCKET_OFFSET].received = true;
                 // do not return now, continue waiting for the right echo packet
             } // else the sequence numbers do not match, ignore this echo packet, its time-out has probably already been reported
         }
